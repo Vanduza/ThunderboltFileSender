@@ -283,7 +283,7 @@ final class TransferEngine: ObservableObject {
         if code == 0 {
             finish(id: task.id, code: 0, message: nil)
         } else {
-            finish(id: task.id, code: code, message: Self.describeError(code: code, out: outTail, err: errText))
+            finish(id: task.id, code: code, message: Self.describeError(code: code, ip: config.ip, out: outTail, err: errText))
         }
     }
 
@@ -367,8 +367,11 @@ final class TransferEngine: ObservableObject {
         onFinished?(record)
     }
 
-    private static func describeError(code: Int32, out: String, err: String) -> String {
+    private static func describeError(code: Int32, ip: String, out: String, err: String) -> String {
         let all = out + "\n" + err
+        if all.contains("Host key verification failed") || all.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+            return "对端主机密钥已变化（该 IP 曾连接过其他 Mac）。在终端执行 ssh-keygen -R \(ip) 清除旧记录后重试。"
+        }
         if all.contains("Permission denied") {
             return "SSH 认证失败：用户名或密码错误，或对端未配置本机公钥。可点「重新检测」修改密码。"
         }

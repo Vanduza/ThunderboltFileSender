@@ -60,8 +60,30 @@ final class LinkChecker: ObservableObject {
         if let r = bridgeOut.range(of: #"inet (\d+\.\d+\.\d+\.\d+)"#, options: .regularExpression) {
             localBridgeIP = String(bridgeOut[r]).replacingOccurrences(of: "inet ", with: "")
         }
+        var bridgeMask: UInt32?
+        if let r = bridgeOut.range(of: #"netmask 0x[0-9a-f]+"#, options: .regularExpression) {
+            bridgeMask = UInt32(String(bridgeOut[r]).dropFirst("netmask 0x".count), radix: 16)
+        }
+        if let local = localBridgeIP, let mask = bridgeMask,
+           let a = Self.ipv4ToInt(local), let b = Self.ipv4ToInt(config.ip),
+           (a & mask) != (b & mask) {
+            set("bridge", .fail, detail: "本机网桥 \(local) 与对端 \(config.ip) 不在同一网段", guidance: [
+                GuidanceLine(text: "两端雷雳网桥的 IP 必须在同一网段。建议：本机 10.0.0.1，对端 10.0.0.2，子网掩码均为 255.255.255.0。"),
+                GuidanceLine(text: "若刚改为手动 IP 但本机仍显示旧地址（如 169.254.x.x），说明设置未生效：在 系统设置 > 网络 中关闭再开启「雷雳网桥」，或重新插拔线缆。"),
+                GuidanceLine(text: "两端都生效后，把上方「对端雷雳网桥 IP」更新为对端的新 IP 再检测。"),
+            ])
+            running = false
+            return false
+        }
         if active {
-            set("bridge", .pass, detail: "bridge0 已连接" + (localBridgeIP.map { " · 本机 IP \($0)" } ?? ""))
+            if localBridgeIP?.hasPrefix("169.254.") == true || config.ip.hasPrefix("169.254.") {
+                set("bridge", .warn, detail: "bridge0 已连接 · 本机 IP \(localBridgeIP ?? "未知")（169.254 链路本地地址）", guidance: [
+                    GuidanceLine(text: "169.254.x.x 通常是 DHCP 失败后的自动分配地址，重启、休眠或插拔线缆后可能漂移，两台 Mac 甚至可能互换地址，导致之前能连的 IP 失效。"),
+                    GuidanceLine(text: "建议两端改为手动固定 IP：系统设置 > 网络 > 雷雳网桥 > 详细信息 > TCP/IP，「配置 IPv4」选「手动」。本机 10.0.0.1，对端 10.0.0.2，掩码 255.255.255.0。"),
+                ])
+            } else {
+                set("bridge", .pass, detail: "bridge0 已连接" + (localBridgeIP.map { " · 本机 IP \($0)" } ?? ""))
+            }
         } else {
             set("bridge", .warn, detail: "bridge0 存在但未连接（status: inactive）", guidance: [
                 GuidanceLine(text: "检查雷雳线两端是否插紧，对端 Mac 是否已开机并登录。"),
@@ -108,6 +130,7 @@ final class LinkChecker: ObservableObject {
                 GuidanceLine(text: "① 最常见原因：对端未开启「远程登录」。在对端 Mac 打开 系统设置 > 通用 > 共享 > 开启「远程登录」（Remote Login）。系统更新后此开关可能被重置。"),
                 GuidanceLine(text: "② 确认端口号：默认 SSH 端口为 22，除非对端手动改过。"),
                 GuidanceLine(text: "③ 排除第三方安全软件（Little Snitch、LuLu、Kaspersky 等）阻断，可临时禁用后重试。"),
+                GuidanceLine(text: "④ 两台 Mac 同名时极易混淆：请确认开启「远程登录」的是对端那台，而不是本机。"),
             ])
             running = false
             return false
@@ -146,7 +169,13 @@ final class LinkChecker: ObservableObject {
             running = false
             return true
         }
-        if combined.contains("Permission denied") {
+        if combined.contains("Host key verification failed") || combined.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+            set("auth", .fail, detail: "对端主机密钥与历史记录不符", guidance: [
+                GuidanceLine(text: "该 IP 之前连接过另一台 Mac（两台同名 Mac 交替使用、地址漂移复用时常见），SSH 为防止中间人攻击会拒绝连接。"),
+                GuidanceLine(text: "确认当前对端可信后，在本机终端清除该 IP 的旧主机密钥，再回到应用重新检测："),
+                GuidanceLine(text: "ssh-keygen -R \(config.ip)", isCommand: true),
+            ])
+        } else if combined.contains("Permission denied") {
             set("auth", .fail, detail: "SSH 认证被拒绝", guidance: config.password.isEmpty ? [
                 GuidanceLine(text: "对端未配置本机的 SSH 公钥。两种解决方式："),
                 GuidanceLine(text: "① 在上方填写对端账户的登录密码（推荐，最简单）。"),
@@ -169,6 +198,17 @@ final class LinkChecker: ObservableObject {
         }
         running = false
         return false
+    }
+
+    private static func ipv4ToInt(_ s: String) -> UInt32? {
+        let parts = s.split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        var v: UInt32 = 0
+        for p in parts {
+            guard let b = UInt32(p), b <= 255 else { return nil }
+            v = (v << 8) | b
+        }
+        return v
     }
 
     /// Quick re-check used by the header button once connected.
