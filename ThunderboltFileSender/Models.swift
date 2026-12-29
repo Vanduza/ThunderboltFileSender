@@ -5,13 +5,17 @@ struct PeerConfig: Equatable {
     var port: String = "22"
     var username: String = NSUserName()
     var destDir: String = "/Users/\(NSUserName())/Downloads"
+    var receiveDir: String = "/Users/\(NSUserName())/Downloads"
     var password: String = ""
     var rememberPassword: Bool = false
 
     var userAtHost: String { "\(username)@\(ip)" }
 
-    var normalizedDestDir: String {
-        var d = destDir.trimmingCharacters(in: .whitespacesAndNewlines)
+    var normalizedDestDir: String { Self.normalize(destDir, username: username) }
+    var normalizedReceiveDir: String { Self.normalize(receiveDir, username: NSUserName()) }
+
+    private static func normalize(_ dir: String, username: String) -> String {
+        var d = dir.trimmingCharacters(in: .whitespacesAndNewlines)
         if d.hasPrefix("~") {
             d = "/Users/\(username)" + d.dropFirst()
         }
@@ -42,7 +46,12 @@ struct PeerConfig: Equatable {
         return d.hasPrefix("/") && d.count > 1
     }
 
-    var isValid: Bool { ipIsValid && portIsValid && usernameIsValid && destIsValid }
+    var receiveIsValid: Bool {
+        let d = normalizedReceiveDir
+        return d.hasPrefix("/") && d.count > 1
+    }
+
+    var isValid: Bool { ipIsValid && portIsValid && usernameIsValid && destIsValid && receiveIsValid }
 
     /// Escape a path for the remote shell (used when rsync lacks --protect-args).
     var remoteDestQuoted: String {
@@ -82,17 +91,57 @@ enum TaskState: Equatable {
     }
 }
 
+/// Which side created the task, relative to the machine displaying it.
+enum TaskOrigin: Equatable {
+    case local, remote
+
+    var isSend: Bool { self == .local }
+    var label: String { isSend ? "发送" : "接收" }
+}
+
 struct TransferTask: Identifiable, Equatable {
-    let id = UUID()
+    var id = UUID()
     let url: URL
     let name: String
     let isDirectory: Bool
+    var origin: TaskOrigin = .local
+    var remotePath: String?
     var totalBytes: Int64 = -1
     var transferredBytes: Int64 = 0
     var speedBps: Double = 0
     var state: TaskState = .preparing
     var startDate: Date?
     var endDate: Date?
+
+    init(url: URL, name: String, isDirectory: Bool) {
+        self.url = url
+        self.name = name
+        self.isDirectory = isDirectory
+    }
+
+    /// Rebuilds a task from the host's snapshot. `flipOrigin` is used on the
+    /// guest side, where the host's "local" tasks are incoming files.
+    init(snapshot: TaskSnapshot, flipOrigin: Bool) {
+        id = snapshot.id
+        url = URL(fileURLWithPath: snapshot.name)
+        name = snapshot.name
+        isDirectory = snapshot.isDirectory
+        let hostOrigin: TaskOrigin = snapshot.origin == "local" ? .local : .remote
+        origin = flipOrigin ? (hostOrigin == .local ? .remote : .local) : hostOrigin
+        totalBytes = snapshot.totalBytes
+        transferredBytes = snapshot.transferredBytes
+        speedBps = snapshot.speedBps
+        switch snapshot.state {
+        case "queued": state = .queued
+        case "transferring": state = .transferring
+        case "completed": state = .completed
+        case "failed": state = .failed(snapshot.error ?? "传输失败")
+        case "cancelled": state = .cancelled
+        default: state = .preparing
+        }
+        startDate = snapshot.start.map(Date.init(timeIntervalSince1970:))
+        endDate = snapshot.end.map(Date.init(timeIntervalSince1970:))
+    }
 
     var progress: Double {
         guard totalBytes > 0 else { return state == .completed ? 1 : 0 }
@@ -116,6 +165,13 @@ struct HistoryRecord: Identifiable, Codable, Equatable {
     var destination: String
     var outcome: Outcome
     var error: String?
+    var direction: Direction?
+
+    enum Direction: String, Codable {
+        case send, receive
+
+        var label: String { self == .send ? "发送" : "接收" }
+    }
 
     enum Outcome: String, Codable {
         case success, failed, cancelled

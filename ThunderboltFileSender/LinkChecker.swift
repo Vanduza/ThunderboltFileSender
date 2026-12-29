@@ -200,6 +200,35 @@ final class LinkChecker: ObservableObject {
         return false
     }
 
+    /// Step 5: connect to the peer app's control channel so both screens can
+    /// switch to the transfer view together.
+    func connectApp(config: PeerConfig) async -> PeerLink? {
+        running = true
+        steps.removeAll { $0.id == "app" }
+        steps.append(CheckStep(id: "app", title: "对端雷雳快传应用（端口 \(PeerLink.controlPort)）"))
+        set("app", .running)
+        let hello = LinkHello(
+            name: Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
+            username: NSUserName(),
+            ip: localBridgeIP,
+            guestDestDir: config.normalizedDestDir,
+            hostReceiveDir: config.normalizedReceiveDir)
+        let link = PeerLink()
+        let ok = await link.connect(to: config.ip, hello: hello)
+        running = false
+        if ok {
+            set("app", .pass, detail: "已连接对端应用 · \(link.peerName)")
+            return link
+        }
+        link.close()
+        set("app", .fail, detail: "无法连接对端应用", guidance: [
+            GuidanceLine(text: "双向互传需要两台 Mac 都打开「雷雳快传」。请在对端 Mac 上打开本应用，在设置页选择「等待连接」。"),
+            GuidanceLine(text: "确认对端应用正显示「等待对端连接…」，然后回到本机点按「检测链路并连接」重试。"),
+            GuidanceLine(text: "若对端安装了防火墙软件（Little Snitch、LuLu 等），请允许本应用监听端口 \(PeerLink.controlPort) 的入站连接。"),
+        ])
+        return nil
+    }
+
     private static func ipv4ToInt(_ s: String) -> UInt32? {
         let parts = s.split(separator: ".")
         guard parts.count == 4 else { return nil }

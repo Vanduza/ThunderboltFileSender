@@ -4,9 +4,12 @@ struct ContentView: View {
     @StateObject private var engine = TransferEngine()
     @StateObject private var history = HistoryStore()
     @StateObject private var checker = LinkChecker()
+    @StateObject private var guest = GuestSession()
 
-    @State private var connected = false
+    private enum Phase { case setup, host, guest }
+    @State private var phase: Phase = .setup
     @State private var config: PeerConfig?
+    @State private var link: PeerLink?
     @State private var pingMs: Double?
     @State private var tab = 0
     @State private var rechecking = false
@@ -15,20 +18,22 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             AppBackground()
-            if connected, let config {
-                mainView(config)
-                    .transition(.opacity)
-            } else {
-                SetupView(checker: checker) { newConfig, ms in
-                    engine.config = newConfig
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        config = newConfig
-                        pingMs = ms
-                        connected = true
-                        tab = 0
-                    }
+            switch phase {
+            case .setup:
+                SetupView(checker: checker) { newConfig, ms, newLink in
+                    enterHost(config: newConfig, pingMs: ms, link: newLink)
+                } onGuestReady: { newLink, hello in
+                    enterGuest(link: newLink, hello: hello)
                 }
                 .transition(.opacity)
+            case .host:
+                if let config {
+                    hostView(config)
+                        .transition(.opacity)
+                }
+            case .guest:
+                guestView
+                    .transition(.opacity)
             }
         }
         .frame(minWidth: 880, minHeight: 620)
@@ -37,24 +42,78 @@ struct ContentView: View {
             engine.onFinished = { [weak history] record in
                 history?.append(record)
             }
+            guest.onFinished = { [weak history] record in
+                history?.append(record)
+            }
         }
-        .alert("雷雳链路已断开", isPresented: $linkLost) {
-            Button("重新检测") { disconnect() }
+        .alert("与对端的连接已断开", isPresented: $linkLost) {
+            Button("重新连接") { disconnect() }
             Button("继续使用", role: .cancel) {}
         } message: {
-            Text("无法 ping 通对端。请检查雷雳线连接、对端是否休眠，或 IP 是否漂移。")
+            Text("雷雳链路中断、对端休眠或退出了应用。请检查连接后重新建立会话。")
         }
     }
 
-    private func mainView(_ config: PeerConfig) -> some View {
+    // MARK: - Session entry
+
+    private func enterHost(config newConfig: PeerConfig, pingMs ms: Double?, link newLink: PeerLink) {
+        engine.config = newConfig
+        engine.onTasksChanged = { [weak engine, weak newLink] in
+            guard let engine, let newLink else { return }
+            newLink.send(.snapshot(engine.makeSnapshot()))
+        }
+        newLink.onMessage = { [weak engine] msg in
+            switch msg {
+            case .sendRequest(let files): engine?.enqueueRemote(files: files)
+            case .cancel(let id): engine?.cancel(id: id)
+            case .retry(let id): engine?.retry(id: id)
+            case .clearFinished: engine?.clearFinished()
+            case .bye: linkLost = true
+            default: break
+            }
+        }
+        newLink.onLost = { linkLost = true }
+        link = newLink
+        newLink.send(.snapshot(engine.makeSnapshot()))
+        withAnimation(.easeOut(duration: 0.25)) {
+            linkLost = false
+            config = newConfig
+            pingMs = ms
+            phase = .host
+            tab = 0
+        }
+    }
+
+    private func enterGuest(link newLink: PeerLink, hello: LinkHello) {
+        guest.configure(link: newLink, hello: hello)
+        newLink.onMessage = { [weak guest] msg in
+            switch msg {
+            case .snapshot(let snapshot): guest?.apply(snapshot)
+            case .bye: linkLost = true
+            default: break
+            }
+        }
+        newLink.onLost = { linkLost = true }
+        link = newLink
+        withAnimation(.easeOut(duration: 0.25)) {
+            linkLost = false
+            pingMs = nil
+            phase = .guest
+            tab = 0
+        }
+    }
+
+    // MARK: - Main views
+
+    private func hostView(_ config: PeerConfig) -> some View {
         VStack(spacing: 0) {
-            header(config)
+            header(peerLabel: config.userAtHost, pingIP: config.ip, disconnectTitle: "更换对端")
             Divider().overlay(Palette.stroke.opacity(0.4))
             Group {
                 if tab == 0 {
-                    TransferView(engine: engine,
-                                 peerLabel: config.userAtHost,
-                                 destLabel: config.normalizedDestDir)
+                    TransferView(model: engine,
+                                 sendTarget: "\(config.userAtHost):\(config.normalizedDestDir)",
+                                 receiveTarget: config.normalizedReceiveDir)
                 } else {
                     HistoryView(store: history)
                 }
@@ -63,7 +122,24 @@ struct ContentView: View {
         }
     }
 
-    private func header(_ config: PeerConfig) -> some View {
+    private var guestView: some View {
+        VStack(spacing: 0) {
+            header(peerLabel: guest.hostLabel, pingIP: guest.hostHello?.ip, disconnectTitle: "断开连接")
+            Divider().overlay(Palette.stroke.opacity(0.4))
+            Group {
+                if tab == 0 {
+                    TransferView(model: guest,
+                                 sendTarget: guest.sendTarget,
+                                 receiveTarget: guest.receiveTarget)
+                } else {
+                    HistoryView(store: history)
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    private func header(peerLabel: String, pingIP: String?, disconnectTitle: String) -> some View {
         HStack(spacing: 14) {
             HStack(spacing: 10) {
                 BoltBadge(size: 30)
@@ -80,7 +156,7 @@ struct ContentView: View {
                     .fill(Palette.success)
                     .frame(width: 7, height: 7)
                     .shadow(color: Palette.success.opacity(0.8), radius: 3)
-                Text(config.userAtHost)
+                Text(peerLabel)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(Palette.text)
                 if let ms = pingMs {
@@ -95,7 +171,7 @@ struct ContentView: View {
             .overlay(Capsule().strokeBorder(Palette.stroke.opacity(0.5), lineWidth: 1))
 
             Button {
-                recheck(config)
+                if let pingIP { recheck(pingIP) }
             } label: {
                 if rechecking {
                     ProgressView().controlSize(.small)
@@ -104,16 +180,16 @@ struct ContentView: View {
                 }
             }
             .buttonStyle(GhostButtonStyle(tint: Palette.bolt))
-            .disabled(rechecking)
+            .disabled(rechecking || pingIP == nil)
             .help("快速检测链路连通性")
 
             Button {
                 disconnect()
             } label: {
-                Label("更换对端", systemImage: "rectangle.portrait.and.arrow.right")
+                Label(disconnectTitle, systemImage: "rectangle.portrait.and.arrow.right")
             }
             .buttonStyle(GhostButtonStyle())
-            .help("返回连接设置")
+            .help("断开当前会话，返回连接设置")
 
             tabPicker
                 .padding(.leading, 6)
@@ -124,12 +200,16 @@ struct ContentView: View {
 
     private var tabPicker: some View {
         HStack(spacing: 2) {
-            tabButton("传输任务", index: 0, badge: engine.activeTasks.count)
+            tabButton("传输任务", index: 0, badge: activeCount)
             tabButton("历史记录", index: 1, badge: history.records.count)
         }
         .padding(3)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Palette.bgBottom.opacity(0.7)))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Palette.stroke.opacity(0.45), lineWidth: 1))
+    }
+
+    private var activeCount: Int {
+        phase == .guest ? guest.activeTasks.count : engine.activeTasks.count
     }
 
     private func tabButton(_ title: String, index: Int, badge: Int) -> some View {
@@ -159,10 +239,10 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
-    private func recheck(_ config: PeerConfig) {
+    private func recheck(_ ip: String) {
         rechecking = true
         Task {
-            let ms = await checker.quickPing(config.ip)
+            let ms = await checker.quickPing(ip)
             rechecking = false
             if let ms {
                 pingMs = ms
@@ -176,8 +256,13 @@ struct ContentView: View {
         for task in engine.activeTasks {
             engine.cancel(id: task.id)
         }
+        engine.onTasksChanged = nil
+        engine.config = nil
+        link?.close()
+        link = nil
+        guest.reset()
         withAnimation(.easeOut(duration: 0.2)) {
-            connected = false
+            phase = .setup
         }
     }
 }

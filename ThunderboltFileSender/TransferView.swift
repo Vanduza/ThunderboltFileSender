@@ -2,10 +2,27 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-struct TransferView: View {
-    @ObservedObject var engine: TransferEngine
-    let peerLabel: String
-    let destLabel: String
+/// Shared surface for both ends of a session: the initiator's TransferEngine
+/// and the waiting side's GuestSession mirror.
+@MainActor
+protocol TransferModel: ObservableObject {
+    var tasks: [TransferTask] { get }
+    var sessionBytes: Int64 { get }
+    func enqueue(urls: [URL])
+    func cancel(id: UUID)
+    func retry(id: UUID)
+    func clearFinished()
+}
+
+extension TransferModel {
+    var activeTasks: [TransferTask] { tasks.filter { !$0.state.isTerminal } }
+    var finishedTasks: [TransferTask] { tasks.filter { $0.state.isTerminal } }
+}
+
+struct TransferView<Model: TransferModel>: View {
+    @ObservedObject var model: Model
+    let sendTarget: String
+    let receiveTarget: String
 
     @State private var dropTargeted = false
     @State private var hoveringDrop = false
@@ -13,7 +30,7 @@ struct TransferView: View {
     var body: some View {
         VStack(spacing: 14) {
             dropZone
-            if engine.tasks.isEmpty {
+            if model.tasks.isEmpty {
                 emptyState
             } else {
                 taskList
@@ -28,7 +45,7 @@ struct TransferView: View {
     // MARK: - Drop zone
 
     private var dropZone: some View {
-        let compact = !engine.tasks.isEmpty
+        let compact = !model.tasks.isEmpty
         return VStack(spacing: compact ? 6 : 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -45,15 +62,29 @@ struct TransferView: View {
                         .font(.system(size: compact ? 24 : 38))
                         .foregroundStyle(Palette.boltGradient)
                         .symbolEffect(.bounce, value: dropTargeted)
-                    Text(dropTargeted ? "松开即开始传输" : "拖拽文件或文件夹到这里，立即开始传输")
+                    Text(dropTargeted ? "松开即开始传输" : "拖拽文件或文件夹到这里，立即发送给对端")
                         .font(.system(size: compact ? 13 : 15.5, weight: .semibold))
                         .foregroundStyle(Palette.text)
                     if !compact {
-                        Text("支持多选 · 文件夹与 .app 将完整传输 · 目标：\(peerLabel):\(destLabel)")
+                        Text("支持多选 · 文件夹与 .app 将完整传输 · 双向互传")
                             .font(.system(size: 12))
                             .foregroundStyle(Palette.textDim)
                             .lineLimit(1)
-                            .truncationMode(.middle)
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.up.right")
+                                .foregroundStyle(Palette.bolt)
+                            Text("发送到 \(sendTarget)")
+                                .foregroundStyle(Palette.textDim)
+                            Text("·")
+                                .foregroundStyle(Palette.textFaint)
+                            Image(systemName: "arrow.down.left")
+                                .foregroundStyle(Palette.success)
+                            Text("接收保存在 \(receiveTarget)")
+                                .foregroundStyle(Palette.textDim)
+                        }
+                        .font(.system(size: 11.5))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     }
                     HStack(spacing: 10) {
                         Button {
@@ -74,13 +105,13 @@ struct TransferView: View {
                 .padding(.vertical, compact ? 12 : 24)
                 .padding(.horizontal, 16)
             )
-            .frame(height: compact ? 118 : 196)
+            .frame(height: compact ? 118 : 210)
             .animation(.easeOut(duration: 0.15), value: dropTargeted)
             .animation(.easeOut(duration: 0.15), value: hoveringDrop)
             .onHover { hoveringDrop = $0 }
             .dropDestination(for: URL.self) { urls, _ in
                 guard !urls.isEmpty else { return false }
-                engine.enqueue(urls: urls)
+                model.enqueue(urls: urls)
                 return true
             } isTargeted: { dropTargeted = $0 }
         }
@@ -91,11 +122,11 @@ struct TransferView: View {
         panel.canChooseFiles = files
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.message = files ? "选择要传输的文件（可多选）" : "选择要传输的文件夹（可多选）"
+        panel.message = files ? "选择要发送给对端的文件（可多选）" : "选择要发送给对端的文件夹（可多选）"
         panel.prompt = "传输"
         panel.begin { resp in
             if resp == .OK {
-                engine.enqueue(urls: panel.urls)
+                model.enqueue(urls: panel.urls)
             }
         }
     }
@@ -111,7 +142,7 @@ struct TransferView: View {
             Text("还没有传输任务")
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(Palette.textDim)
-            Text("拖入文件后自动排队传输，全程走雷雳网桥高速通道")
+            Text("两端都可以拖入文件互传，全程走雷雳网桥高速通道")
                 .font(.system(size: 12))
                 .foregroundStyle(Palette.textFaint)
             Spacer()
@@ -122,10 +153,10 @@ struct TransferView: View {
     private var taskList: some View {
         ScrollView {
             LazyVStack(spacing: 10) {
-                ForEach(engine.tasks) { task in
+                ForEach(model.tasks) { task in
                     TaskRow(task: task,
-                            onCancel: { engine.cancel(id: task.id) },
-                            onRetry: { engine.retry(id: task.id) })
+                            onCancel: { model.cancel(id: task.id) },
+                            onRetry: { model.retry(id: task.id) })
                 }
             }
             .padding(.vertical, 2)
@@ -136,14 +167,14 @@ struct TransferView: View {
 
     private var footer: some View {
         HStack(spacing: 14) {
-            let active = engine.activeTasks.count
-            let done = engine.tasks.filter { $0.state == .completed }.count
+            let active = model.activeTasks.count
+            let done = model.tasks.filter { $0.state == .completed }.count
             Label("队列 \(active)", systemImage: "list.number")
             Label("完成 \(done)", systemImage: "checkmark.circle")
-            Label("本次已传 \(Fmt.bytes(engine.sessionBytes))", systemImage: "bolt.fill")
+            Label("本次已传 \(Fmt.bytes(model.sessionBytes))", systemImage: "bolt.fill")
             Spacer()
-            if !engine.finishedTasks.isEmpty {
-                Button("清除已完成") { engine.clearFinished() }
+            if !model.finishedTasks.isEmpty {
+                Button("清除已完成") { model.clearFinished() }
                     .buttonStyle(GhostButtonStyle())
             }
         }
@@ -208,6 +239,7 @@ struct TaskRow: View {
                         .foregroundStyle(Palette.textDim)
                     }
                     Spacer()
+                    DirectionTag(origin: task.origin)
                     StateChip(text: task.state.label, color: stateColor)
                     if case .failed = task.state {
                         Button(action: onRetry) {
@@ -273,5 +305,22 @@ struct TaskRow: View {
             }
         }
         .frame(height: 12)
+    }
+}
+
+struct DirectionTag: View {
+    let origin: TaskOrigin
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: origin.isSend ? "arrow.up.right" : "arrow.down.left")
+                .font(.system(size: 9.5, weight: .bold))
+            Text(origin.label)
+                .font(.system(size: 10.5, weight: .semibold))
+        }
+        .foregroundStyle(origin.isSend ? Palette.bolt : Palette.success)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Capsule().fill((origin.isSend ? Palette.bolt : Palette.success).opacity(0.10)))
     }
 }

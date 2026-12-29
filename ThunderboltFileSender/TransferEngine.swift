@@ -99,6 +99,7 @@ final class TransferEngine: ObservableObject {
 
     var config: PeerConfig?
     var onFinished: ((HistoryRecord) -> Void)?
+    var onTasksChanged: (() -> Void)?
 
     private var process: Process?
     private var runningID: UUID?
@@ -123,6 +124,28 @@ final class TransferEngine: ObservableObject {
             tasks.append(task)
             prepare(id: task.id)
         }
+        onTasksChanged?()
+    }
+
+    /// Files requested by the peer app: pulled from the peer into the local
+    /// receive directory. Sizes were computed on the peer side.
+    func enqueueRemote(files: [RemoteFile]) {
+        guard config != nil else { return }
+        for file in files {
+            guard !tasks.contains(where: { $0.id == file.id }) else { continue }
+            var task = TransferTask(url: URL(fileURLWithPath: file.path),
+                                    name: file.name,
+                                    isDirectory: file.isDirectory)
+            task.id = file.id
+            task.origin = .remote
+            task.remotePath = file.path
+            task.totalBytes = file.totalBytes
+            task.state = .queued
+            tasks.append(task)
+            sizeCache[file.id] = (file.totalBytes, file.sizeMap)
+        }
+        onTasksChanged?()
+        startNext()
     }
 
     func retry(id: UUID) {
@@ -131,6 +154,7 @@ final class TransferEngine: ObservableObject {
         tasks[i].transferredBytes = 0
         tasks[i].speedBps = 0
         tasks[i].endDate = nil
+        onTasksChanged?()
         startNext()
     }
 
@@ -143,11 +167,17 @@ final class TransferEngine: ObservableObject {
             tasks[i].state = .cancelled
             tasks[i].endDate = Date()
             recordHistory(for: tasks[i])
+            onTasksChanged?()
         }
     }
 
     func clearFinished() {
         tasks.removeAll { $0.state.isTerminal }
+        onTasksChanged?()
+    }
+
+    func makeSnapshot() -> LinkSnapshot {
+        LinkSnapshot(tasks: tasks.map(TaskSnapshot.init(task:)), sessionBytes: sessionBytes)
     }
 
     private func prepare(id: UUID) {
@@ -162,6 +192,7 @@ final class TransferEngine: ObservableObject {
             self.sizeCache[id] = sizes
             self.tasks[j].totalBytes = sizes.total
             self.tasks[j].state = .queued
+            self.onTasksChanged?()
             self.startNext()
         }
     }
@@ -174,6 +205,7 @@ final class TransferEngine: ObservableObject {
         runningID = tasks[i].id
         cancelRequested = false
         let task = tasks[i]
+        onTasksChanged?()
         Task { await self.run(task: task, config: config) }
     }
 
@@ -200,6 +232,8 @@ final class TransferEngine: ObservableObject {
         let sizes: (total: Int64, map: [String: Int64])
         if let cached = sizeCache[task.id] {
             sizes = cached
+        } else if task.origin == .remote {
+            sizes = (max(0, task.totalBytes), [:])
         } else {
             sizes = await Task.detached(priority: .userInitiated) {
                 Self.computeSizes(for: task.url)
@@ -211,11 +245,26 @@ final class TransferEngine: ObservableObject {
         var sshCmd = "ssh -p \(config.port) -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 -o ServerAliveInterval=15"
         if config.password.isEmpty { sshCmd += " -o BatchMode=yes" }
         args += ["-e", sshCmd]
-        args.append(task.url.path)
-        let dest = rsyncIsV3
-            ? "\(config.userAtHost):\(config.normalizedDestDir)"
-            : "\(config.userAtHost):\(config.remoteDestQuoted)"
-        args.append(dest)
+        if task.origin == .remote, let remotePath = task.remotePath {
+            let receiveDir = config.normalizedReceiveDir
+            do {
+                try FileManager.default.createDirectory(atPath: receiveDir, withIntermediateDirectories: true)
+            } catch {
+                finish(id: task.id, code: -1, message: "无法创建本机接收目录：\(error.localizedDescription)")
+                return
+            }
+            let source = rsyncIsV3
+                ? "\(config.userAtHost):\(remotePath)"
+                : "\(config.userAtHost):\(config.sshShellQuoted(remotePath))"
+            args.append(source)
+            args.append(receiveDir)
+        } else {
+            args.append(task.url.path)
+            let dest = rsyncIsV3
+                ? "\(config.userAtHost):\(config.normalizedDestDir)"
+                : "\(config.userAtHost):\(config.remoteDestQuoted)"
+            args.append(dest)
+        }
 
         let parser = ProgressParser(overallMode: rsyncIsV3, sizes: sizes.map, totalBytes: sizes.total)
         let errBox = ErrBox()
@@ -315,6 +364,7 @@ final class TransferEngine: ObservableObject {
         lastUIUpdate[id] = now
         tasks[i].transferredBytes = bytes
         tasks[i].speedBps = speed
+        onTasksChanged?()
     }
 
     private func finish(id: UUID, code: Int32, message: String?) {
@@ -340,6 +390,7 @@ final class TransferEngine: ObservableObject {
         lastUIUpdate[id] = nil
         sizeCache[id] = nil
         recordHistory(for: tasks[i])
+        onTasksChanged?()
         startNext()
     }
 
@@ -361,9 +412,10 @@ final class TransferEngine: ObservableObject {
             duration: max(0, duration),
             date: Date(),
             peer: config.userAtHost,
-            destination: config.normalizedDestDir,
+            destination: task.origin == .remote ? config.normalizedReceiveDir : config.normalizedDestDir,
             outcome: outcome,
-            error: error)
+            error: error,
+            direction: task.origin == .remote ? .receive : .send)
         onFinished?(record)
     }
 
@@ -397,7 +449,7 @@ final class TransferEngine: ObservableObject {
 
     // MARK: - Size computation
 
-    nonisolated private static func computeSizes(for url: URL) -> (total: Int64, map: [String: Int64]) {
+    nonisolated static func computeSizes(for url: URL) -> (total: Int64, map: [String: Int64]) {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return (0, [:]) }
@@ -423,6 +475,8 @@ final class TransferEngine: ObservableObject {
         return (total, map)
     }
 }
+
+extension TransferEngine: TransferModel {}
 
 private nonisolated final class ErrBox: @unchecked Sendable {
     private let lock = NSLock()

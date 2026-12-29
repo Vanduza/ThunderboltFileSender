@@ -120,6 +120,9 @@ struct HistoryRow: View {
                             Text(Fmt.bytes(record.bytes))
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(Palette.textDim)
+                            if let dir = record.direction {
+                                StateChip(text: dir.label, color: dir == .send ? Palette.bolt : Palette.success)
+                            }
                             StateChip(text: record.outcome.label, color: outcomeColor)
                         }
                         HStack(spacing: 6) {
